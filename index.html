@@ -133,6 +133,7 @@ async function loadRace(ses) {
     S.status = 'Carico le auto…';
     await chunk(cidx(S.T)); if (stale()) return;
     S.status = ''; S.ready = true; S.playing = true; S.picker = false;
+    placeCircuit(r);
   } catch (e) { if (!stale()) { S.err = e.message; S.status = ''; S.picker = true; } }
 }
 
@@ -196,6 +197,123 @@ function trackState(T) {
   }
   s.msg = msg && T - msg.t < 15000 ? msg.message : '';
   return s;
+}
+
+/* ================= POSIZIONE REALE (tracciati: bacinger/f1-circuits, licenza MIT) ================= */
+const GEO_URL = 'https://cdn.jsdelivr.net/gh/bacinger/f1-circuits@master/f1-circuits.geojson';
+const GEO_MAX = 45, GEO_DEBUG = new URLSearchParams(location.search).has('geo');   // ?geo mostra il tracciato reale sovrapposto
+// JSON salvato con la Cache API; senza contesto sicuro la Cache API manca e si scarica ogni volta
+async function cachedJson(url, init) {
+  const store = 'caches' in self ? await caches.open('cordolo-v1').catch(() => null) : null;
+  const old = await store?.match(url); if (old) return old.json();
+  const r = await fetch(url, init); if (!r.ok) throw new Error('codice ' + r.status);
+  const txt = await r.text(), j = JSON.parse(txt);
+  await store?.put(url, new Response(txt, { headers: { 'Content-Type': 'application/json' } })).catch(() => {});
+  return j;
+}
+//#region allineamento
+// Piano locale in metri (ellissoide WGS84): x = est, z = sud, come la scena vista dall'alto
+function geoPlane(lon0, lat0) {
+  const f = lat0 * Math.PI / 180, e2 = .00669438, w = 1 - e2 * Math.sin(f) ** 2, d = Math.PI / 180;
+  const kx = d * 6378137 / Math.sqrt(w) * Math.cos(f), kz = -d * 6378137 * (1 - e2) / w ** 1.5;
+  return { to: (lon, lat) => [(lon - lon0) * kx, (lat - lat0) * kz], from: (x, z) => [lon0 + x / kx, lat0 + z / kz] };
+}
+// n punti equidistanti su una linea chiusa [[x, z], …]
+function resample(p, n) {
+  const m = p.length, L = [0]; for (let i = 0; i < m; i++) { const a = p[i], b = p[(i + 1) % m]; L.push(L[i] + Math.hypot(b[0] - a[0], b[1] - a[1])); }
+  const out = []; for (let k = 0, i = 0; k < n; k++) { const s = L[m] * k / n; while (L[i + 1] < s) i++; const a = p[i], b = p[(i + 1) % m], f = (s - L[i]) / (L[i + 1] - L[i] || 1); out.push([a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f]); }
+  return out;
+}
+// punto più vicino su una linea chiusa: [x, z, distanza]
+function nearest(line, x, z) {
+  let bx = 0, bz = 0, bd = Infinity;
+  for (let i = 0, j = line.length - 1; i < line.length; j = i++) {
+    const a = line[j], b = line[i], dx = b[0] - a[0], dz = b[1] - a[1], f = Math.min(1, Math.max(0, ((x - a[0]) * dx + (z - a[1]) * dz) / (dx * dx + dz * dz || 1)));
+    const px = a[0] + dx * f, pz = a[1] + dz * f, d = (px - x) ** 2 + (pz - z) ** 2; if (d < bd) { bd = d; bx = px; bz = pz; }
+  }
+  return [bx, bz, Math.sqrt(bd)];
+}
+// Similitudine ai minimi quadrati g → w: rotazione e scala sono un numero complesso (c, s), quindi lo specchio è impossibile
+function fitSim(pairs) {
+  let W = 0, gx = 0, gz = 0, wx = 0, wz = 0, c = 0, s = 0, q = 0;
+  for (const [a, b, k] of pairs) { W += k; gx += k * a[0]; gz += k * a[1]; wx += k * b[0]; wz += k * b[1]; }
+  gx /= W; gz /= W; wx /= W; wz /= W;
+  for (const [a, b, k] of pairs) { const ax = a[0] - gx, az = a[1] - gz, x = b[0] - wx, z = b[1] - wz; c += k * (ax * x + az * z); s += k * (ax * z - az * x); q += k * (ax * ax + az * az); }
+  c /= q; s /= q; return { c, s, x: wx - c * gx + s * gz, z: wz - s * gx - c * gz };
+}
+const simTo = (m, a) => [m.c * a[0] - m.s * a[1] + m.x, m.s * a[0] + m.c * a[1] + m.z];
+const simFrom = (m, a) => { const k = m.c * m.c + m.s * m.s, x = a[0] - m.x, z = a[1] - m.z; return [(m.c * x + m.s * z) / k, (m.c * z - m.s * x) / k]; };
+// Tutti gli shift nei due versi: restituisce la similitudine con lo scarto minore
+function coarseFit(geo, path, n = 240) {
+  const w = resample(path, n), fw = resample(geo, n); let best = null;
+  const mean = p => p.reduce((a, b) => [a[0] + b[0] / n, a[1] + b[1] / n], [0, 0]), mw = mean(w), mg = mean(fw);
+  const wc = w.map(p => [p[0] - mw[0], p[1] - mw[1]]), sq = p => p.reduce((a, b) => a + b[0] * b[0] + b[1] * b[1], 0), ww = sq(wc);
+  for (const dir of [1, -1]) {
+    const g = fw.map((_, i) => { const p = fw[(i * dir + n) % n]; return [p[0] - mg[0], p[1] - mg[1]]; }), gg = sq(g);
+    for (let k = 0; k < n; k++) {
+      let c = 0, s = 0; for (let i = 0, j = k; i < n; i++, j = j + 1 === n ? 0 : j + 1) { const a = g[j], b = wc[i]; c += a[0] * b[0] + a[1] * b[1]; s += a[0] * b[1] - a[1] * b[0]; }
+      const err = Math.sqrt(Math.max(0, ww - (c * c + s * s) / gg) / n);
+      if (!best || err < best.err) { const C = c / gg, S = s / gg; best = { err, dir, c: C, s: S, x: mw[0] - C * mg[0] + S * mg[1], z: mw[1] - S * mg[0] - C * mg[1] }; }
+    }
+  }
+  return best;
+}
+// ICP nei due sensi; i tratti modificati negli anni (varianti tolte o aggiunte) pesano poco
+function icp(geo, path, m) {
+  const w = resample(path, 360), g = resample(geo, 360);
+  const match = () => { const line = geo.map(a => simTo(m, a)), out = [];
+    for (const p of w) { const q = nearest(line, p[0], p[1]); out.push([simFrom(m, q), p, q[2]]); }
+    for (const a of g) { const p = simTo(m, a), q = nearest(w, p[0], p[1]); out.push([a, [q[0], q[1]], q[2]]); }
+    return out; };
+  for (let i = 0; i < 40; i++) {
+    const o = m; m = fitSim(match().map(([a, b, d]) => [a, b, 1 / (1 + (d / 12) ** 2)]));
+    if (Math.abs(m.c - o.c) + Math.abs(m.s - o.s) < 1e-6 && Math.hypot(m.x - o.x, m.z - o.z) < .01) break;
+  }
+  const d = match().map(z => z[2]).sort((a, b) => a - b);
+  return { ...m, err: Math.sqrt(d.reduce((a, b) => a + b * b, 0) / d.length), med: d[d.length >> 1], max: d[d.length - 1] };
+}
+// Confronta la forma con tutti i tracciati: nessuna tabella di nomi da mantenere
+async function alignCircuit(features, path, pause = () => {}) {
+  const all = [];
+  for (const f of features) {
+    const ll = f.geometry.coordinates, [lon0, lat0] = ll[0], plane = geoPlane(lon0, lat0), geo = ll.map(p => plane.to(p[0], p[1]));
+    if (geo.length > 2 && Math.hypot(geo[0][0] - geo[geo.length - 1][0], geo[0][1] - geo[geo.length - 1][1]) < 1) geo.pop();
+    const m = coarseFit(geo, path), scale = Math.hypot(m.c, m.s);
+    if (scale > .9 && scale < 1.1) all.push({ f, plane, geo, m });   // entrambi in metri: un'altra scala indica un altro circuito
+    await pause();
+  }
+  let best = null;
+  for (const a of all.sort((a, b) => a.m.err - b.m.err).slice(0, 3)) { const m = icp(a.geo, path, a.m); if (!best || m.err < best.m.err) best = { ...a, coarse: a.m, m }; await pause(); }
+  if (!best) return null;
+  const { f, plane, geo, m } = best;
+  return { id: f.properties.id, name: f.properties.Name, err: m.err, med: m.med, max: m.max, coarse: best.coarse.err, dir: best.coarse.dir, scale: Math.hypot(m.c, m.s), rot: Math.atan2(m.s, m.c),
+    line: geo.map(a => simTo(m, a)), toWorld: (lon, lat) => simTo(m, plane.to(lon, lat)), toGeo: (x, z) => plane.from(...simFrom(m, [x, z])) };
+}
+//#endregion
+let geoFile = null;
+// Parte a gara avviata e non la blocca. r.geo: undefined = in corso, null = scenario procedurale, oggetto = posizione reale
+async function placeCircuit(r) {
+  let g = null, why = 'circuito inventato della demo';
+  if (!DEMO) try {
+    const j = await (geoFile ??= cachedJson(GEO_URL).catch(e => { geoFile = null; throw e; }));
+    if (r !== R) return;
+    g = await alignCircuit(j.features, r.path.slice(0, -1).map(p => [p.x, p.z]), () => sleep(0));
+    why = !g ? 'nessun tracciato compatibile' : g.err > GEO_MAX ? 'errore di ' + g.err.toFixed(0) + ' m con ' + g.name : '';
+    if (why) g = null;
+  } catch (e) { g = null; why = 'tracciati non disponibili: ' + e.message; }
+  if (r !== R) return;
+  r.geo = g;
+  const msg = g ? `Posizione reale: ${g.name}, errore ${g.err.toFixed(1)} m, scala ${g.scale.toFixed(4)}, rotazione ${(g.rot * 180 / Math.PI).toFixed(1)}°` : 'Scenario procedurale: ' + why;
+  console.info(msg);
+  if (GEO_DEBUG) showGeo(r, msg);
+}
+function showGeo(r, msg) {
+  let e = document.getElementById('geo');
+  if (!e) { e = document.createElement('div'); e.id = 'geo'; e.style.cssText = 'position:fixed;left:12px;top:12px;padding:8px 12px;background:#0f1f23e6;font-size:15px;pointer-events:none'; document.body.append(e); }
+  e.textContent = msg; if (!r.geo) return;
+  const v = resample(r.geo.line, 1200).map(([x, z]) => { let y = 0, d = Infinity; for (const p of r.path) { const k = (p.x - x) ** 2 + (p.z - z) ** 2; if (k < d) { d = k; y = p.y; } } return new THREE.Vector3(x, y + 1.5, z); });
+  const m = new THREE.LineBasicMaterial({ color: '#ff2fd0' }); if (S.mode === 'segui') m.clippingPlanes = clip;
+  r.mats.push(m); track.add(new THREE.LineLoop(new THREE.BufferGeometry().setFromPoints(v), m));
 }
 
 /* ================= SCENA ================= */
@@ -551,7 +669,7 @@ async function demoApi(path) {
   return out;
 }
 
-if (DEMO) window.__app = { S, renderer, table, panels, camera, get R() { return R; }, seek, setMode, cars, loadRace };
+if (DEMO || GEO_DEBUG) window.__app = { S, renderer, table, panels, camera, get R() { return R; }, seek, setMode, cars, loadRace };
 (async () => {
   let y = YEARS[YEARS.length - 1]; await loadYear(y);
   while (!S.races.length && !S.err && S.year === y && y > 2023) await loadYear(--y);
