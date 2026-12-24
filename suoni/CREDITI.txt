@@ -1,2 +1,3 @@
-motore.wav: ciclo di 0,6-0,8 s ricavato (taglio e dissolvenza) da "Red-Bull-Cosworth-STR1-2006-David-Coulthard.ogg" di Edvvc,
-Wikimedia Commons, licenza CC BY-SA 3.0 (https://creativecommons.org/licenses/by-sa/3.0/). Il file derivato ha la stessa licenza.
+v6.wav: ciclo a giri costanti ricavato da "Formula 1 Whoosh Zip Flyby 6" di Geoff-Bremner-Audio,
+https://freesound.org/people/Geoff-Bremner-Audio/sounds/745819/ , licenza CC BY-NC 4.0 (solo uso non commerciale).
+Modifiche: estratto, riportato a giri costanti (11.000), filtrato e reso ciclico.
